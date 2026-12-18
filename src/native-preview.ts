@@ -12,13 +12,15 @@ export function nativePreviewRequest(editor: HTMLElement, mode: SplitPreviewMode
   if (!URL.canParse(address, location.href)) return;
   const url = new URL(address, location.href);
   const repo = location.pathname.split('/').slice(0, 3).join('/');
-  if (url.origin !== location.origin || !['/preview', repo + '/wiki/_preview', repo + '/wiki/preview'].includes(url.pathname)) return;
+  if (url.origin !== location.origin || !['/preview', repo + '/preview', repo + '/wiki/_preview', repo + '/wiki/preview'].includes(url.pathname.replace(/\/$/, ''))) return;
 
   const fields = new URLSearchParams();
+  const owner = editor.closest('form');
+  const csrf = form?.querySelector<HTMLInputElement>('.js-data-preview-url-csrf') ??
+    owner?.querySelector<HTMLInputElement>('.js-data-preview-url-csrf') ??
+    (form && owner?.querySelector<HTMLInputElement>('input[name="authenticity_token"]'));
+  if (csrf) fields.set('authenticity_token', csrf.value);
   if (form) {
-    const csrf = form.querySelector<HTMLInputElement>('.js-data-preview-url-csrf') ??
-      form.closest('form')?.querySelector<HTMLInputElement>('input[name="authenticity_token"]');
-    if (csrf) fields.set('authenticity_token', csrf.value);
     for (const name of ['path', 'comment_id']) {
       const input = form.querySelector<HTMLInputElement>('.js-' + name.replace('_', '-'));
       if (input?.value) fields.set(name, input.value);
@@ -33,7 +35,7 @@ export function nativePreviewRequest(editor: HTMLElement, mode: SplitPreviewMode
     }
   }
   if (mode === 'wiki') {
-    const format = (form ?? document).querySelector<HTMLSelectElement>('#wiki_format');
+    const format = (owner ?? form ?? document).querySelector<HTMLSelectElement>('#wiki_format, #gollum-editor-format, select[name="wiki[format]"]');
     fields.set('wiki_format', format?.value ?? editor.dataset.markupLang ?? 'markdown');
   }
   return { url, fields };
@@ -46,7 +48,7 @@ export async function fetchPreview(request: NonNullable<ReturnType<typeof native
   body.set('text', text);
   const response = await fetch(request.url, {
     method: 'POST', credentials: 'same-origin', mode: 'same-origin', redirect: 'error', signal, body,
-    headers: { 'GitHub-Verified-Fetch': 'true', Accept: 'text/html' },
+    headers: { 'GitHub-Verified-Fetch': 'true', 'X-Requested-With': 'XMLHttpRequest', Accept: 'text/html' },
   });
   const type = response.headers.get('content-type')?.split(';')[0].trim().toLowerCase();
   if (!response.ok || type !== 'text/html') throw new Error('Preview unavailable');

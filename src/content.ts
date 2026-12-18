@@ -1,15 +1,16 @@
-import { defaults, effectiveWidth, splitPreviewMode, pageTypeFor, readSettings, settingKeys, supportsEditorHeight, type Settings } from './model';
-import { setSplitPreview } from './split-preview';
+import { defaults, effectiveWidth, repositoryPage, readSettings, settingKeys, type Settings } from './model';
+import { clearStalePreviews, setSplitPreview } from './split-preview';
 import { sitesKey } from './sites';
 
 (() => {
   const scope = globalThis as typeof globalThis & { refineGitHubLoaded?: boolean };
   if (scope.refineGitHubLoaded) return;
   scope.refineGitHubLoaded = true;
+  clearStalePreviews();
   let settings: Settings = { ...defaults }, ready = false;
   let enabledHosts: string[] = [];
   let currentURL = '';
-  let overview: HTMLElement | null = null;
+  let overview = document.querySelector<HTMLElement>('.refine-overview-readme');
   let frame = 0;
   const sizes = new ResizeObserver(scheduleOverview);
   const changes = new MutationObserver(scheduleOverview);
@@ -25,10 +26,15 @@ import { sitesKey } from './sites';
     }
     const split = document.querySelector('[data-component="SplitPageLayout"].container-xl:has(#folders-and-files)');
     const article = split?.querySelector('.js-snippet-clipboard-copy-unpositioned > article.markdown-body');
-    const panel = article?.parentElement?.parentElement ?? null;
-    const pane = split?.closest('#repos-split-pane-content, #repo-content-pjax-container');
+    // Classic repository pages place the README below the file list in a Primer Layout.
+    const classic = !split && location.pathname.split('/')[3] !== 'blob'
+      ? document.querySelector<HTMLElement>('#repo-content-pjax-container .Layout-main #readme:has(.markdown-body)')
+      : null;
+    const panel = classic ?? article?.parentElement?.parentElement ?? null;
+    const pane = (classic ?? split)?.closest('#repos-split-pane-content, #repo-content-pjax-container');
     const column = split?.querySelector('[data-component="SplitPageLayout.Content"]');
-    const sidebar = column?.parentElement?.querySelector('[data-component="SplitPageLayout.Pane"]');
+    const sidebar = classic?.closest('.Layout')?.querySelector(':scope > .Layout-sidebar') ??
+      column?.parentElement?.querySelector('[data-component="SplitPageLayout.Pane"]');
     if (overview !== panel) clearOverview();
     if (!panel?.parentElement || !pane) return;
     overview = panel;
@@ -53,7 +59,7 @@ import { sitesKey } from './sites';
     panel.style.setProperty('--refine-sidebar-clearance', gap + 'px');
     sizes.observe(pane);
     sizes.observe(panel.parentElement);
-    const files = split?.querySelector('table');
+    const files = (split ?? classic?.closest('.Layout-main'))?.querySelector('table');
     if (files) sizes.observe(files);
   }
   function clearOverview(): void {
@@ -65,14 +71,15 @@ import { sitesKey } from './sites';
   function apply(): void {
     if (!chrome.runtime?.id) return;
     currentURL = location.href;
-    const editor = ready && settings.enabled ? splitPreviewMode(currentURL, enabledHosts) : undefined;
+    const page = ready && settings.enabled ? repositoryPage(currentURL, enabledHosts) : undefined;
+    const editor = page?.editor;
     setSplitPreview(settings.splitPreview ? editor : undefined);
-    const type = ready && settings.enabled ? pageTypeFor(currentURL, enabledHosts) : undefined;
+    const type = page?.type;
     const active = type !== undefined;
     const widthType = type ?? (editor === 'issue' ? 'issues' : editor === 'file' ? 'markdown' : editor);
     const width = widthType ? effectiveWidth(settings, widthType) : 'default';
     const html = document.documentElement;
-    const resizeEditor = ready && settings.enabled && settings.editorHeight !== 'default' && supportsEditorHeight(currentURL, enabledHosts);
+    const resizeEditor = !!page?.supportsEditorHeight && settings.editorHeight !== 'default';
     html.classList.toggle('refine-editor-height', resizeEditor);
     if (resizeEditor) html.style.setProperty('--refine-editor-height', settings.editorHeight + 'px');
     else html.style.removeProperty('--refine-editor-height');

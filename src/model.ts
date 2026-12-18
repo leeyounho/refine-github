@@ -17,38 +17,39 @@ const PREFIX = 'refine:';
 const widthKey = (type: PageType) => PREFIX + 'width:' + type;
 export const settingKeys = ['splitPreview', 'width', 'focus', 'fontSize', 'editorHeight', 'wide', 'enabled'].map(key => PREFIX + key).concat(pageTypes.map(widthKey));
 
-function repositoryPath(href: string, enabledHosts: readonly string[]): string[] | undefined {
+const reservedOwners = new Set(['orgs', 'users', 'settings', 'marketplace', 'features', 'topics', 'collections',
+  'sponsors', 'notifications', 'issues', 'pulls', 'search', 'site_admin', 'enterprises', 'organizations']);
+
+const markdownFile = /\.(md|markdown|mdown|mkd)$/i;
+const writingSections = new Set(['issues', 'pull', 'pulls', 'compare', 'commit', 'discussions', 'wiki', 'new', 'edit']);
+
+export function repositoryPage(href: string, enabledHosts: readonly string[]) {
   const url = new URL(href);
   if (url.protocol !== 'https:' || (url.origin !== 'https://github.com' && !enabledHosts.includes(url.hostname))) return;
   const parts = url.pathname.split('/').filter(Boolean);
   const [owner, repo] = parts;
-  if (!owner || !repo || ['orgs', 'users', 'settings', 'marketplace', 'features', 'topics', 'collections', 'sponsors'].includes(owner)) return;
-  return parts;
-}
-
-export function supportsEditorHeight(href: string, enabledHosts: readonly string[]): boolean {
-  const parts = repositoryPath(href, enabledHosts);
-  return !!parts && ['issues', 'pull', 'pulls', 'compare', 'commit', 'discussions', 'wiki', 'new', 'edit'].includes(parts[2]);
+  if (!owner || !repo || reservedOwners.has(owner.toLowerCase())) return;
+  return {
+    type: pageTypeFor(parts),
+    editor: splitPreviewMode(parts),
+    supportsEditorHeight: writingSections.has(parts[2]),
+  };
 }
 
 export type SplitPreviewMode = 'issue' | 'wiki' | 'file' | undefined;
 
-export function splitPreviewMode(href: string, enabledHosts: readonly string[]): SplitPreviewMode {
-  const parts = repositoryPath(href, enabledHosts);
-  if (!parts) return;
+function splitPreviewMode(parts: string[]): SplitPreviewMode {
   const [, , section, id] = parts;
   if (section === 'issues' && (id === 'new' || /^\d+$/.test(id ?? ''))) return 'issue';
   if (section === 'wiki' && ['_edit', '_new'].includes(parts.at(-1)!)) return 'wiki';
-  if (section === 'edit' && parts.length >= 5 && /\.(md|markdown|mdown|mkd)$/i.test(parts.at(-1)!)) return 'file';
+  if (section === 'edit' && parts.length >= 5 && markdownFile.test(parts.at(-1)!)) return 'file';
 }
 
-export function pageTypeFor(href: string, enabledHosts: readonly string[] = []): PageType | undefined {
-  const parts = repositoryPath(href, enabledHosts);
-  if (!parts) return;
+function pageTypeFor(parts: string[]): PageType | undefined {
   const [, , section, number] = parts;
   const tail = parts.slice(3);
   if (!section || (section === 'tree' && tail.length > 0)) return 'markdown';
-  if (section === 'blob' && tail.length >= 2 && /\.(md|markdown|mdown|mkd)$/i.test(tail.at(-1)!)) return 'markdown';
+  if (section === 'blob' && tail.length >= 2 && markdownFile.test(tail.at(-1)!)) return 'markdown';
   if (section === 'compare' || (section === 'commit' && tail.length === 1)) return 'diff';
   if (tail.some(part => part === '_new' || part === '_edit')) return;
   if (section === 'wiki') return 'wiki';

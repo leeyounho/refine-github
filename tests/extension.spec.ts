@@ -113,6 +113,14 @@ test('settings reach already-open GitHub tabs after the extension reloads', asyn
   const options = await optionsFor(popup);
   await options.getByLabel('Font size').selectOption('20');
   await expect(other.locator('.markdown-body')).toHaveCSS('font-size', '20px');
+  const draft = await context.newPage();
+  await draft.goto(baseURL + '/edit/main/README.md');
+  await draft.locator('main').evaluate(main => {
+    main.innerHTML = '<div><textarea id="code-editor">Before reload</textarea></div>';
+  });
+  await options.getByLabel('Side-by-side Markdown preview').check();
+  const pane = draft.locator('.refine-split-preview');
+  await expect(pane).toHaveText('Before reload');
   const worker = context.waitForEvent('serviceworker');
   await popup.evaluate(() => setTimeout(() => chrome.runtime.reload(), 0));
   await worker;
@@ -120,6 +128,11 @@ test('settings reach already-open GitHub tabs after the extension reloads', asyn
   const reopenedOptions = await optionsFor(controls);
   await reopenedOptions.getByLabel('Font size').selectOption('13');
   await controls.getByRole('radio', { name: 'Full width' }).check();
+  await draft.locator('textarea').fill('After reload');
+  await expect(pane).toHaveText(['After reload']);
+  await reopenedOptions.getByLabel('Side-by-side Markdown preview').uncheck();
+  await expect(pane).toHaveCount(0);
+  await expect(draft.locator('textarea')).toHaveValue('After reload');
   for (const tab of [page, other]) {
     await expect(tab.locator('.markdown-body')).toHaveCSS('font-size', '13px');
     await expect(tab.locator('.container-xl')).toHaveCSS('max-width', 'none');
@@ -208,6 +221,10 @@ test('Markdown split preview tracks a draft and restores the editor tabs', async
   await page.locator('.cm-content').press('Control+Home');
   await page.keyboard.insertText('# Start\n\n');
   await expect(preview.getByRole('heading', { name: 'Start' })).toBeVisible();
+  // Enterprise can replace the editor with a version whose draft API is unavailable.
+  await page.locator('.cm-editor').evaluate(editor => editor.replaceWith(editor.cloneNode(true)));
+  await expect(preview).toHaveCount(0);
+  await expect(page.getByRole('button', { name: 'Preview' })).toBeVisible();
   await page.evaluate(() => history.pushState({}, '', '/acme/workspace/edit/main/app.ts'));
   await expect(preview).toHaveCount(0);
   await expect(page.getByRole('button', { name: 'Edit' })).toBeVisible();
@@ -319,8 +336,53 @@ for (const kind of ['issue', 'wiki'] as const) {
     await page.locator('textarea').fill('**Updated draft**');
     await expect(pane.locator('strong')).toHaveText('Updated draft');
     await expect(pane).toHaveAttribute('data-local-preview', /Local preview/);
+    if (!wiki) {
+      const retainedPreview = await page.evaluate(() => {
+        history.pushState({}, '', './43');
+        document.dispatchEvent(new Event('turbo:load'));
+        return !!document.querySelector('.refine-split-preview');
+      });
+      expect(retainedPreview).toBe(false);
+      // The new issue may render before the previous form has been removed.
+      await page.locator('main').evaluate(main => {
+        main.insertAdjacentHTML('beforeend', '<div id="new-form"><textarea name="body">New form</textarea></div>');
+      });
+      await expect(page.locator('#new-form .refine-split-preview')).toHaveText('New form');
+      await expect(pane).toHaveCount(1);
+      await page.locator('#new-form').evaluate(form => form.remove());
+      await page.locator('textarea').fill('Next issue');
+      await expect(pane).toHaveText('Next issue');
+    }
   });
 }
+
+test('live updates do not block previews and form resets discard unsent drafts', async ({ page, context }) => {
+  const options = await optionsFor(await popupFor(context));
+  await options.getByLabel('Side-by-side Markdown preview').check();
+  const sent: string[] = [];
+  await page.route('https://github.com/preview', async route => {
+    sent.push(route.request().postData() ?? '');
+    await route.fulfill({ contentType: 'text/html', body: '<p>Rendered</p>' });
+  });
+  await page.goto(baseURL + '/issues/42');
+  await page.locator('main').evaluate(main => {
+    main.innerHTML = '<span></span><form><div><textarea name="issue[body]"></textarea></div></form>';
+    const ticker = main.querySelector('span')!;
+    const interval = setInterval(() => { ticker.textContent = String(performance.now()); }, 25);
+    document.addEventListener('stop-ticker', () => clearInterval(interval), { once: true });
+  });
+  const pane = page.locator('.refine-split-preview');
+  await expect(pane).toBeVisible();
+  await page.evaluate(() => document.dispatchEvent(new Event('stop-ticker')));
+  await page.locator('textarea').fill('Discard this');
+  await expect(pane).toHaveText('Discard this');
+  await page.locator('form').evaluate(form => form.reset());
+  await expect(pane).toBeEmpty();
+  await page.locator('textarea').fill('Keep this');
+  await expect(pane).toHaveText('Rendered');
+  expect(sent).toHaveLength(1);
+  expect(sent[0]).toContain('Keep this');
+});
 
 test('server-only markup preserves scroll anchors on subsequent blocks', async ({ page, context }) => {
   const options = await optionsFor(await popupFor(context));
@@ -669,6 +731,14 @@ test('documents and diffs follow options and restore preferences across OFF and 
   await expect(page.locator('article')).toHaveCSS('font-size', '19px');
   await page.goto(baseURL + '/blob/main/app.ts');
   await expect(page.locator('html')).not.toHaveClass(/refine-active/);
+  await open(page, '/blob/main/guide.md');
+  const article = page.locator('article');
+  await expect.poll(() => article.evaluate(el =>
+    el.getBoundingClientRect().width - el.parentElement!.getBoundingClientRect().width)).toBe(0);
+  for (const path of ['/notifications/subscriptions', '/site_admin/stats', '/enterprises/acme']) {
+    await page.goto('https://github.com' + path);
+    await expect(page.locator('html')).not.toHaveClass(/refine-active/);
+  }
 });
 
 test('history-only navigation updates reading styles for wiki articles and editors', async ({ page, context }) => {
@@ -688,6 +758,67 @@ test('history-only navigation updates reading styles for wiki articles and edito
   }
   await page.goBack();
   await expect(body).toHaveCSS('font-size', '16px');
+});
+
+test('classic repository layouts keep files and conversations visible', async ({ page, context }) => {
+  const popup = await popupFor(context);
+  const options = await optionsFor(popup);
+  await popup.getByRole('radio', { name: 'Full width' }).check();
+  await options.getByLabel('Font size').selectOption('19');
+  await open(page, '');
+  await page.locator('main').evaluate(main => {
+    main.innerHTML = `<div class="container-xl"><div class="Layout">
+      <div class="Layout-main"><table><tr><td>Files</td></tr></table>
+        <div id="readme"><div class="markdown-body">README</div></div>
+      </div><aside class="Layout-sidebar"><div style="height:200px">About</div></aside>
+    </div></div>`;
+  });
+  await expect(page.locator('#readme')).toHaveClass(/refine-overview-readme/);
+  await expect(page.locator('.markdown-body')).toHaveCSS('font-size', '19px');
+  await expect(page.locator('.container-xl')).toHaveCSS('width', '1100px');
+  await expect.poll(() => page.locator('#readme').evaluate(el =>
+    Math.floor(el.getBoundingClientRect().top - document.querySelector('aside div')!.getBoundingClientRect().bottom))).toBe(16);
+  await open(page, '/blob/main/Guide.md');
+  await page.locator('main').evaluate(main => {
+    main.innerHTML = '<div class="container" style="width:980px"><div class="file"><div class="markdown-body">Guide</div></div></div>';
+  });
+  await expect(page.locator('.container')).toHaveCSS('width', '1384px');
+  await expect(page.locator('.markdown-body')).toHaveCSS('font-size', '19px');
+  await open(page, '/pull/7');
+  await page.locator('main').evaluate(main => {
+    main.innerHTML = '<div id="discussion_bucket"><div class="col-md-9" style="width:75%">Thread</div><div id="pr-conversation-sidebar">Labels</div></div>';
+  });
+  await popup.getByLabel('Focus', { exact: true }).check();
+  await expect(page.locator('#pr-conversation-sidebar')).toBeHidden();
+  await expect(page.locator('.col-md-9')).toHaveCSS('width', '1384px');
+  await popup.getByLabel('Focus', { exact: true }).uncheck();
+  await expect(page.locator('#pr-conversation-sidebar')).toBeVisible();
+});
+
+test('classic Wiki preview reads sibling controls from the editor form', async ({ page, context }) => {
+  const options = await optionsFor(await popupFor(context));
+  await options.getByLabel('Editor height').selectOption('320');
+  await options.getByLabel('Side-by-side Markdown preview').check();
+  await page.route(baseURL + '/wiki/preview/', async route => {
+    const headers = route.request().headers();
+    const body = await new Response(route.request().postDataBuffer(), {
+      headers: { 'Content-Type': headers['content-type'] },
+    }).formData();
+    expect(headers['x-requested-with']).toBe('XMLHttpRequest');
+    expect(body.get('authenticity_token')).toBe('preview-token');
+    await route.fulfill({ contentType: 'text/html', body: '<p>' + body.get('wiki_format') + '</p>' });
+  });
+  await page.goto(baseURL + '/wiki/Guide/_edit');
+  await page.locator('main').evaluate(main => {
+    main.innerHTML = `<form><input name="authenticity_token" value="save-token">
+      <input class="js-data-preview-url-csrf" value="preview-token">
+      <select id="gollum-editor-format"><option>asciidoc</option><option>markdown</option></select>
+      <div data-preview-url="/acme/workspace/wiki/preview/"><textarea name="gollum:body">Draft</textarea></div></form>`;
+  });
+  await expect(page.locator('textarea')).toHaveCSS('height', '320px');
+  await expect(page.locator('.refine-split-preview')).toHaveText('asciidoc');
+  await page.locator('select').selectOption('markdown');
+  await expect(page.locator('.refine-split-preview')).toHaveText('markdown');
 });
 
 test('enterprise access is scoped to one host, survives reset and can be removed', async ({ page, context }) => {
@@ -737,6 +868,30 @@ test('enterprise access is scoped to one host, survives reset and can be removed
   await expect(observer.getByRole('button', { name: 'Disable on this site' })).toBeVisible();
   await expect(page.locator('html')).toHaveClass(/refine-active/);
   await expect(other.locator('html')).not.toHaveClass(/refine-active/);
+  // A legacy shell can constrain the repository before the main landmark.
+  await page.locator('main').evaluate(main => {
+    const shell = document.createElement('div');
+    shell.className = 'container-xl';
+    const wrapper = document.createElement('div');
+    wrapper.setAttribute('role', 'main');
+    wrapper.id = 'repo-content-pjax-container';
+    const container = main.querySelector<HTMLElement>('.container-xl')!;
+    container.className = 'container';
+    container.style.width = '980px';
+    wrapper.append(container);
+    shell.append(wrapper);
+    main.replaceWith(shell);
+  });
+  const container = page.locator('[role="main"] .container');
+  await page.setViewportSize({ width: 2200, height: 1000 });
+  await popup.getByRole('radio', { name: 'Wide' }).check();
+  await expect(container).toHaveCSS('width', '1600px');
+  await page.setViewportSize({ width: 1440, height: 1000 });
+  await expect(container).toHaveCSS('width', '1440px');
+  await popup.getByRole('radio', { name: 'Full width' }).check();
+  await expect(container).toHaveCSS('width', '1440px');
+  await popup.getByRole('radio', { name: 'Default' }).check();
+  await expect(container).toHaveCSS('width', '980px');
   await options.getByLabel('Font size').selectOption('19');
   await expect(page.locator('.markdown-body')).toHaveCSS('font-size', '19px');
   await page.reload();
@@ -749,6 +904,11 @@ test('enterprise access is scoped to one host, survives reset and can be removed
   });
   const preview = page.getByRole('region', { name: 'Markdown preview' });
   await expect(preview).toHaveText('Enterprise preview');
+  const repoEndpoint = 'https://' + host + '/acme/workspace/preview';
+  await page.route(repoEndpoint, route => route.fulfill({ contentType: 'text/html', body: '<p>Repository preview</p>' }));
+  await page.locator('textarea').evaluate(el => el.parentElement!.dataset.previewUrl = '/acme/workspace/preview');
+  await expect(preview).toHaveText('Repository preview');
+  await page.locator('textarea').evaluate(el => delete el.parentElement!.dataset.previewUrl);
   await page.unroute(enterpriseEndpoint);
   await page.route(enterpriseEndpoint, route => route.fulfill({ json: { error: 'Sign in required' } }));
   await page.locator('textarea').fill('**Offline draft**');
@@ -764,10 +924,18 @@ test('enterprise access is scoped to one host, survives reset and can be removed
   await expect(page.locator('.markdown-body')).toHaveCSS('font-size', '19px');
   await popup.getByRole('button', { name: 'Reset', exact: true }).click();
   await expect(page.locator('.markdown-body')).toHaveCSS('font-size', '14px');
+  await options.getByLabel('Side-by-side Markdown preview').check();
+  await page.goto(issueURL);
+  await page.locator('main').evaluate(main => {
+    main.innerHTML = '<div><textarea name="issue[body]">Keep this draft</textarea></div>';
+  });
+  await expect(preview).toBeVisible();
   await disable.click();
   await expect(enable).toBeVisible();
   await expect(observer.getByRole('button', { name: 'Enable on this site' })).toBeVisible();
   await expect(page.locator('html')).not.toHaveClass(/refine-active/);
+  await expect(preview).toHaveCount(0);
+  await expect(page.locator('textarea')).toHaveValue('Keep this draft');
   expect(await popup.evaluate(() => chrome.permissions.getAll())).not.toMatchObject({
     origins: expect.arrayContaining(['https://git.corp.test/*']),
   });

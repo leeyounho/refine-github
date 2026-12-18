@@ -2,7 +2,8 @@
 function textareaOffsets(editor: HTMLTextAreaElement, pane: HTMLElement, lines: number[]): number[] {
   const style = getComputedStyle(editor);
   const mirror = document.createElement('div');
-  mirror.style.cssText = 'all:initial;position:fixed;visibility:hidden;pointer-events:none;box-sizing:border-box;';
+  // Resetting the locale can select a different monospace font on localized systems.
+  mirror.style.cssText = 'all:initial;-webkit-locale:inherit;position:fixed;visibility:hidden;pointer-events:none;box-sizing:border-box;';
   for (const property of ['font', 'line-height', 'letter-spacing', 'word-spacing', 'text-indent', 'tab-size',
     'padding', 'direction', 'word-break', 'overflow-wrap', 'white-space', 'text-transform']) {
     mirror.style.setProperty(property, style.getPropertyValue(property));

@@ -8,6 +8,7 @@ const editorSelector = '.cm-editor:has(.cm-content[contenteditable="true"]), .Co
 const issueSelector = 'textarea:is(.js-comment-field, .comment-form-textarea, [name="body"], [name$="[body]"], [data-testid="markdown-editor-textarea"], [aria-label="Markdown value"], #issue-body), .js-write-bucket textarea';
 const wikiSelector = 'textarea:is(#wiki-body, #gollum-editor-body, [name="wiki[body]"], [name="gollum:body"])';
 let mode: SplitPreviewMode;
+let pathname = '';
 interface Preview {
   host: HTMLElement;
   pane: HTMLElement;
@@ -18,6 +19,8 @@ interface Preview {
   timer?: number;
 }
 const previews = new Map<HTMLElement, Preview>();
+// Turbo can change the URL while the previous issue's editor is still mounted.
+const previousDrafts = new WeakMap<HTMLElement, { path: string; text: string }>();
 const observedEditors = new Set<HTMLElement>();
 // GitHub can show the same Write panel again without replacing any DOM nodes.
 const editorSizes = new ResizeObserver(schedule);
@@ -31,27 +34,46 @@ const observer = new MutationObserver(records => {
 });
 
 function schedule(): void {
-  revision++;
-  clearTimeout(timer);
-  timer = window.setTimeout(() => void refresh(), 100);
+  // Unrelated live updates must not keep postponing editor discovery.
+  if (!mode || timer) return;
+  timer = window.setTimeout(() => {
+    timer = 0;
+    void refresh();
+  }, 100);
+}
+
+function cancelNative(preview: Preview): void {
+  clearTimeout(preview.timer);
+  preview.pending?.abort();
+  preview.pending = undefined;
 }
 
 function removePreview(editor: HTMLElement): void {
   const preview = previews.get(editor);
-  clearTimeout(preview?.timer);
-  preview?.pending?.abort();
-  const pane = preview?.pane;
-  const host = preview?.host;
-  preview?.scroll.destroy();
   delete editor.dataset.refineEditor;
-  pane?.remove();
   editor.classList.remove('refine-split-source');
-  if (!host?.querySelector(':scope > .refine-split-preview')) host?.classList.remove('refine-split-host');
+  if (!preview) return;
+  cancelNative(preview);
+  preview.scroll.destroy();
+  preview.pane.remove();
+  const { host } = preview;
+  if (!host.querySelector(':scope > .refine-split-preview')) host.classList.remove('refine-split-host');
   previews.delete(editor);
 }
 
 function restoreTabs(): void {
   document.querySelectorAll('.refine-split-tab').forEach(tab => tab.classList.remove('refine-split-tab'));
+}
+
+// Reloading an unpacked extension replaces the script context but retains its DOM.
+export function clearStalePreviews(): void {
+  document.querySelectorAll('section.refine-split-preview[aria-label="Markdown preview"]').forEach(pane => pane.remove());
+  document.querySelectorAll('.refine-split-host').forEach(host => host.classList.remove('refine-split-host'));
+  document.querySelectorAll('.refine-split-source').forEach(editor => {
+    editor.classList.remove('refine-split-source');
+    editor.removeAttribute('data-refine-editor');
+  });
+  restoreTabs();
 }
 
 function editorTabs() {
@@ -67,6 +89,7 @@ function editorTabs() {
 
 async function refresh(): Promise<void> {
   if (!chrome.runtime?.id) { setSplitPreview(undefined); return; }
+  const request = ++revision;
   const selector = mode === 'issue' ? issueSelector : mode === 'wiki' ? wikiSelector + ', ' + editorSelector : editorSelector;
   const candidates = new Set([...document.querySelectorAll<HTMLElement>(selector)].filter(editor =>
     !(editor instanceof HTMLTextAreaElement && editor.closest('.CodeMirror, .cm-editor'))));
@@ -83,8 +106,8 @@ async function refresh(): Promise<void> {
     }
   }
   const editors = [...candidates].filter(editor => editor.getClientRects().length && !editor.closest('[hidden]'));
-  for (const [editor, { pane }] of previews) {
-    if (!editors.includes(editor) || pane.parentElement !== editor.parentElement) removePreview(editor);
+  for (const [editor, { pane, host }] of previews) {
+    if (!editors.includes(editor) || pane.parentElement !== host || editor.parentElement !== host) removePreview(editor);
   }
   const tabs = mode === 'file' ? editorTabs() : undefined;
   if (!editors.length) {
@@ -92,15 +115,17 @@ async function refresh(): Promise<void> {
     if (tabs?.preview.matches('[aria-selected="true"], [aria-pressed="true"], [aria-checked="true"]')) tabs.edit.click();
     return;
   }
-  const request = revision;
   for (const editor of editors) {
     const host = editor.parentElement!;
-    if (!editor.classList.contains('refine-split-source')) editor.classList.add('refine-split-source');
     if (!(editor instanceof HTMLTextAreaElement)) editor.dataset.refineEditor ??= crypto.randomUUID();
     const text: unknown = editor instanceof HTMLTextAreaElement ? editor.value :
       await chrome.runtime.sendMessage({ type: 'read-markdown-editor', editorId: editor.dataset.refineEditor }).catch(() => null);
-    if (request !== revision || !editor.isConnected) return;
+    if (request !== revision || !editor.isConnected || editor.parentElement !== host) return;
     if (typeof text !== 'string') { removePreview(editor); continue; }
+    const old = previousDrafts.get(editor);
+    if (old && old.path !== pathname && old.text === text) continue;
+    previousDrafts.delete(editor);
+    if (!editor.classList.contains('refine-split-source')) editor.classList.add('refine-split-source');
     let preview = previews.get(editor);
     if (!preview) {
       const pane = document.createElement('section');
@@ -112,16 +137,10 @@ async function refresh(): Promise<void> {
       previews.set(editor, preview);
     }
     if (!host.classList.contains('refine-split-host')) host.classList.add('refine-split-host');
-    if (tabs) {
-      for (const tab of [tabs.edit, tabs.preview]) {
-        if (!tab.classList.contains('refine-split-tab')) tab.classList.add('refine-split-tab');
-      }
-    }
     const native = nativePreviewRequest(editor, mode);
     const context = JSON.stringify([location.pathname, native?.url.href, native?.fields.toString()]);
     if (text !== preview.lastText || context !== preview.context) {
-      clearTimeout(preview.timer);
-      preview.pending?.abort();
+      cancelNative(preview);
       delete preview.pane.dataset.localPreview;
       render(preview.pane, text);
       preview.scroll.updated(text);
@@ -131,25 +150,37 @@ async function refresh(): Promise<void> {
         preview.pane.dataset.localPreview = 'GitHub preview unavailable · Local preview';
       }
       if (native && text.trim()) {
-        const controller = new AbortController();
-        preview.pending = controller;
-        preview.timer = window.setTimeout(async () => {
-          try {
-            const result = await fetchPreview(native, text, controller.signal);
-            if (controller.signal.aborted || !editor.isConnected ||
-              (editor instanceof HTMLTextAreaElement && editor.value !== text)) return;
-            // Native HTML may contain relative Wiki links. Resolve them against the
-            // viewed page and open links without navigating away from the unsaved draft.
-            resolveLinks(result);
-            mapPreviewLines(preview.pane, result);
-            preview.pane.replaceChildren(result);
-            preview.scroll.updated(text);
-          } catch {
-            if (!controller.signal.aborted) preview.pane.dataset.localPreview = 'GitHub preview unavailable · Local preview';
-          }
-        }, 400);
+        preview.timer = window.setTimeout(() => void updateNative(editor, preview, native, text), 400);
       }
     }
+  }
+  if (tabs && previews.size) {
+    for (const tab of [tabs.edit, tabs.preview]) tab.classList.add('refine-split-tab');
+  } else {
+    restoreTabs();
+  }
+}
+
+async function updateNative(editor: HTMLElement, preview: Preview,
+  native: NonNullable<ReturnType<typeof nativePreviewRequest>>, text: string): Promise<void> {
+  const controller = new AbortController();
+  preview.pending = controller;
+  // The form may be reset, hidden or removed before the next scheduled refresh.
+  const current = () => !controller.signal.aborted && chrome.runtime?.id &&
+    editor.parentElement === preview.host && editor.getClientRects().length &&
+    (!(editor instanceof HTMLTextAreaElement) || editor.value === text);
+  try {
+    if (!current()) return;
+    const result = await fetchPreview(native, text, controller.signal);
+    if (!current()) return;
+    resolveLinks(result);
+    mapPreviewLines(preview.pane, result);
+    preview.pane.replaceChildren(result);
+    preview.scroll.updated(text);
+  } catch {
+    if (current()) preview.pane.dataset.localPreview = 'GitHub preview unavailable · Local preview';
+  } finally {
+    if (preview.pending === controller) preview.pending = undefined;
   }
 }
 
@@ -170,7 +201,7 @@ function render(pane: HTMLElement, text: string): void {
 function resolveLinks(content: DocumentFragment): void {
   const file = new URL(location.href);
   file.search = file.hash = '';
-  if (mode === 'wiki') file.pathname = file.pathname.replace(/\/_edit$/, '').replace(/\/_new$/, '/');
+  if (mode === 'wiki') file.pathname = file.pathname.replace(/\/_edit\/?$/, '').replace(/\/_new\/?$/, '/');
   file.pathname = file.pathname.replace(/^(\/[^/]+\/[^/]+)\/edit\//, '$1/blob/');
   for (const link of content.querySelectorAll<HTMLAnchorElement>('a[href]')) {
     const href = link.getAttribute('href')!;
@@ -188,8 +219,19 @@ function resolveLinks(content: DocumentFragment): void {
 }
 
 export function setSplitPreview(active: SplitPreviewMode): void {
-  if (active === mode) { if (active) schedule(); return; }
+  const nextPath = location.pathname.replace(/\/$/, '');
+  if (active === mode && pathname === nextPath) { if (active) schedule(); return; }
+  if (pathname !== nextPath && (mode === 'issue' || mode === 'wiki')) {
+    for (const [editor, preview] of previews) {
+      const text = editor instanceof HTMLTextAreaElement ? editor.value : preview.lastText;
+      if (text) previousDrafts.set(editor, { path: pathname, text });
+    }
+  }
   mode = active;
+  revision++;
+  clearTimeout(timer);
+  timer = 0;
+  pathname = nextPath;
   editorSizes.disconnect();
   observedEditors.clear();
   for (const editor of previews.keys()) removePreview(editor);
@@ -197,16 +239,16 @@ export function setSplitPreview(active: SplitPreviewMode): void {
   if (active) {
     observer.observe(document.documentElement, {
       subtree: true, childList: true, characterData: true,
-      attributeFilter: active === 'issue' ? ['hidden', 'class'] : ['hidden'],
+      attributeFilter: active === 'issue' ? ['hidden', 'class', 'data-preview-url'] : ['hidden', 'data-preview-url'],
     });
     document.addEventListener('input', schedule, true);
     document.addEventListener('change', schedule, true);
+    document.addEventListener('reset', schedule, true);
     schedule();
   } else {
     observer.disconnect();
     document.removeEventListener('input', schedule, true);
     document.removeEventListener('change', schedule, true);
-    clearTimeout(timer);
-    revision++;
+    document.removeEventListener('reset', schedule, true);
   }
 }
