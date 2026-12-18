@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "Refine GitHub",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "description": "GitHub 이슈, PR, 위키, Markdown 문서와 변경 내역의 읽기 환경을 조절합니다.",
   "options_ui": { "page": "options.html", "open_in_tab": true },
   "permissions": ["storage", "activeTab", "scripting"],

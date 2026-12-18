@@ -1,6 +1,6 @@
 {
   "name": "refine-github",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "description": "Width, focus mode, and body font size for GitHub Issues, Wiki, and Pull Requests.",
   "scripts": {
     "build": "node scripts/build.mjs",
