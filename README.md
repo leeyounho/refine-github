@@ -15,6 +15,10 @@ Refine GitHub lets you adjust page layouts and edit Markdown with a side-by-side
 - `scripting` applies scripts and styles to open GitHub tabs and reads the full draft from GitHub’s code editor for the live preview.
 - **Host access** enables layouts and previews on `https://github.com/*`. The optional `https://*/*` permission is requested only for the Enterprise host you enable.
 
+## Compatibility checks
+
+Run `npm run test:compat` for the layout and editor regression tests in Edge. See the [GitHub and GHES compatibility log (한국어)](docs/github-compatibility.ko.md) for measurements, live checks, and steps to repeat after an upgrade.
+
 ## Support
 
 https://ko-fi.com/coffee320ml

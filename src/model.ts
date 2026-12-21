@@ -2,14 +2,29 @@ export const widthLabels = { default: 'Default', wide: 'Wide', full: 'Full width
 export type WidthPreset = keyof typeof widthLabels;
 export type PageWidth = WidthPreset | number;
 export const widthStep = 16;
+const widePixels = 1600;
 export const widthStops: PageWidth[] = ['default',
   ...Array.from({ length: (2560 - 960) / widthStep + 1 }, (_, i) => {
     const px = 960 + i * widthStep;
-    return px === 1600 ? 'wide' as const : px;
+    return px === widePixels ? 'wide' as const : px;
   }), 'full'];
+
+export function widthLimit(width: PageWidth): number | undefined {
+  if (width === 'wide') return widePixels;
+  if (typeof width === 'number') return width;
+}
+
 export const pageTypes = ['issues', 'pulls', 'discussions', 'wiki', 'markdown', 'diff'] as const;
 export type PageType = typeof pageTypes[number];
-export interface Settings { splitPreview: boolean; enabled: boolean; width: PageWidth; focus: boolean; fontSize: number | 'default'; editorHeight: number | 'default'; widths: Partial<Record<PageType, PageWidth>> }
+export interface Settings {
+  splitPreview: boolean;
+  enabled: boolean;
+  width: PageWidth;
+  focus: boolean;
+  fontSize: number | 'default';
+  editorHeight: number | 'default';
+  widths: Partial<Record<PageType, PageWidth>>;
+}
 export const defaults: Settings = { splitPreview: false, enabled: true, width: 'default', focus: false, fontSize: 'default', editorHeight: 'default', widths: {} };
 export const fontSizes = Array.from({ length: 13 }, (_, index) => 8 + index);
 export const editorHeights = [160, 240, 320, 480, 640, 800];
@@ -22,21 +37,25 @@ const reservedOwners = new Set(['orgs', 'users', 'settings', 'marketplace', 'fea
 
 const markdownFile = /\.(md|markdown|mdown|mkd)$/i;
 const writingSections = new Set(['issues', 'pull', 'pulls', 'compare', 'commit', 'discussions', 'wiki', 'new', 'edit']);
+const editorWidths = { issue: 'issues', wiki: 'wiki', file: 'markdown' } as const satisfies Record<string, PageType>;
+export type SplitPreviewMode = keyof typeof editorWidths | undefined;
 
 export function repositoryPage(href: string, enabledHosts: readonly string[]) {
   const url = new URL(href);
   if (url.protocol !== 'https:' || (url.origin !== 'https://github.com' && !enabledHosts.includes(url.hostname))) return;
   const parts = url.pathname.split('/').filter(Boolean);
-  const [owner, repo] = parts;
+  const [owner, repo, section] = parts;
   if (!owner || !repo || reservedOwners.has(owner.toLowerCase())) return;
+  const type = pageTypeFor(parts);
+  const editor = splitPreviewMode(parts);
   return {
-    type: pageTypeFor(parts),
-    editor: splitPreviewMode(parts),
-    supportsEditorHeight: writingSections.has(parts[2]),
+    type,
+    editor,
+    widthType: type ?? (editor && editorWidths[editor]),
+    isBlob: type === 'markdown' && section === 'blob',
+    supportsEditorHeight: writingSections.has(section),
   };
 }
-
-export type SplitPreviewMode = 'issue' | 'wiki' | 'file' | undefined;
 
 function splitPreviewMode(parts: string[]): SplitPreviewMode {
   const [, , section, id] = parts;
@@ -60,20 +79,20 @@ function pageTypeFor(parts: string[]): PageType | undefined {
   if (section === 'pulls' || (section === 'pull' && /^\d+$/.test(number ?? ''))) return 'pulls';
 }
 
-function isWidth(value: unknown): value is PageWidth {
-  return widthStops.some(width => width === value);
+function readWidth(value: unknown): PageWidth | undefined {
+  // The slider has one stop for the numeric limit and its named preset.
+  if (value === widePixels) return 'wide';
+  return widthStops.find(width => width === value);
 }
 
 export function readSettings(data: Record<string, unknown>): Settings {
   const settings: Settings = { ...defaults, widths: {} };
   settings.splitPreview = data[PREFIX + 'splitPreview'] === true;
   settings.enabled = data[PREFIX + 'enabled'] !== false;
-  const width = data[PREFIX + 'width'];
-  if (isWidth(width)) settings.width = width;
-  else if (data[PREFIX + 'wide'] === true) settings.width = 'full';
+  settings.width = readWidth(data[PREFIX + 'width']) ?? (data[PREFIX + 'wide'] === true ? 'full' : defaults.width);
   for (const type of pageTypes) {
-    const value = data[widthKey(type)];
-    if (isWidth(value)) settings.widths[type] = value;
+    const value = readWidth(data[widthKey(type)]);
+    if (value !== undefined) settings.widths[type] = value;
   }
   const focus = data[PREFIX + 'focus'];
   if (typeof focus === 'boolean') settings.focus = focus;

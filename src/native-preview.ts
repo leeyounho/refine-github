@@ -22,7 +22,9 @@ export function nativePreviewRequest(editor: HTMLElement, mode: SplitPreviewMode
   if (csrf) fields.set('authenticity_token', csrf.value);
   if (form) {
     for (const name of ['path', 'comment_id']) {
-      const input = form.querySelector<HTMLInputElement>('.js-' + name.replace('_', '-'));
+      const selector = '.js-' + name.replace('_', '-');
+      const input = form.querySelector<HTMLInputElement>(selector) ??
+        (mode === 'wiki' && name === 'path' ? owner?.querySelector<HTMLInputElement>(selector) : null);
       if (input?.value) fields.set(name, input.value);
     }
   } else {

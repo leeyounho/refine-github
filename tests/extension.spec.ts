@@ -1,46 +1,8 @@
-import { test as base, expect, chromium, type BrowserContext, type Page } from '@playwright/test';
-import { mkdtemp, rm, readFile } from 'node:fs/promises';
-import { tmpdir } from 'node:os';
-import { join, resolve } from 'node:path';
+import { expect } from '@playwright/test';
+import { readFile } from 'node:fs/promises';
+import { join } from 'node:path';
 import { build } from 'esbuild';
-
-const extension = resolve('dist');
-const baseURL = 'https://github.com/acme/workspace';
-const fixture = `<!doctype html><html lang="en"><head><title>GitHub reading settings</title><style>
-body{margin:0;font:14px/1.6 system-ui}main{padding:28px}.container-xl{max-width:1100px;margin:auto}.Layout{display:grid;grid-template-columns:minmax(0,1fr) 190px;gap:28px}.markdown-body{font-size:14px;padding:20px;border:1px solid #ddd}pre{font-size:13px}
-</style></head><body><main id="repo-content-pjax-container"><div class="container-xl"><h1>GitHub page</h1><div class="Layout"><section><article class="markdown-body"><h2>Overview</h2><p>Read issues, documentation, and code reviews comfortably.</p></article><pre>Code diff stays at its original size.</pre></section><aside class="discussion-sidebar Layout-sidebar">Assignees and labels</aside></div></div></main></body></html>`;
-
-const test = base.extend<{ context: BrowserContext; page: Page }>({
-  context: async ({}, use) => {
-    const profile = await mkdtemp(join(tmpdir(), 'refine-github-test-'));
-    const context = await chromium.launchPersistentContext(profile, {
-      channel: 'msedge', headless: true, viewport: { width: 1440, height: 1000 },
-      args: [`--disable-extensions-except=${extension}`, `--load-extension=${extension}`],
-      ignoreDefaultArgs: ['--disable-extensions'],
-    });
-    await context.route('https://github.com/**', route => route.fulfill({ contentType: 'text/html', body: fixture }));
-    try { await use(context); } finally { await context.close(); await rm(profile, { recursive: true, force: true }); }
-  },
-  page: async ({ context }, use) => { const page = await context.newPage(); await use(page); },
-});
-async function open(page: Page, path = '/issues/42') {
-  await page.goto(baseURL + path); await expect(page.locator('html')).toHaveClass(/refine-active/);
-}
-async function popupFor(context: BrowserContext): Promise<Page> {
-  const page = await context.newPage(); await page.goto('edge://extensions-internals');
-  const json = JSON.parse(await page.locator('body').innerText());
-  const records = Array.isArray(json) ? json : json.extensions;
-  const extension = records.find((entry: { name: string }) => entry.name === 'Refine GitHub');
-  expect(extension).toBeTruthy();
-  await page.goto(`chrome-extension://${extension.id}/popup.html`);
-  await expect(page.getByRole('group', { name: 'Page width' })).toBeVisible(); return page;
-}
-
-async function optionsFor(popup: Page): Promise<Page> {
-  const options = await popup.context().newPage();
-  await options.goto(new URL('options.html', popup.url()).href);
-  return options;
-}
+import { baseURL, extension, fixture, open, optionsFor, popupFor, test } from './fixtures';
 
 test('popup exposes reading settings and no page panel is injected', async ({ page, context }) => {
   await open(page);
@@ -174,7 +136,7 @@ test('editor height follows settings on writing routes and preserves drafts', as
   await expect(page.locator('html')).not.toHaveClass(/refine-editor-height/);
 });
 
-test('Markdown split preview tracks a draft and restores the editor tabs', async ({ page, context }) => {
+test('Markdown split preview tracks a draft and restores the editor tabs', { tag: '@compat' }, async ({ page, context }) => {
   const options = await optionsFor(await popupFor(context));
   await page.goto(baseURL + '/edit/main/README.md');
   await page.locator('main').evaluate(main => {
@@ -610,6 +572,24 @@ test('a successful retry clears a save error in the popup', async ({ context }) 
   await expect(popup.getByRole('status')).toBeHidden();
 });
 
+test('a stored numeric 1600 uses the same width as Wide in settings and on the page', async ({ page, context }) => {
+  const popup = await popupFor(context);
+  await popup.evaluate(() => chrome.storage.local.set({
+    'refine:wide': true, 'refine:width': 1600, 'refine:width:pulls': 1600,
+  }));
+  await page.setViewportSize({ width: 2400, height: 900 });
+  await open(page);
+  const options = await optionsFor(popup);
+  await expect(page.locator('.container-xl')).toHaveCSS('width', '1600px');
+  await expect(options.getByLabel('Shared page width')).toHaveAttribute('aria-valuetext', '1600 px');
+  await expect(options.getByLabel('Pull requests')).toHaveAttribute('aria-valuetext', '1600 px');
+  await options.getByLabel('Shared page width').press('End');
+  await expect(page.locator('.container-xl')).toHaveCSS('max-width', 'none');
+  await open(page, '/compare/a...b');
+  await expect(page.locator('.container-xl')).toHaveCSS('width', '1600px');
+  await expect(options.getByLabel('Compare & commits')).toHaveAttribute('aria-valuetext', 'Use PR · 1600 px');
+});
+
 test('width modes on an ultrawide screen preserve the legacy preference', async ({ page, context }) => {
   await page.setViewportSize({ width: 2560, height: 1000 });
   await open(page);
@@ -667,7 +647,7 @@ test('README width and font follow settings inside the signed-in repository pane
   await expect(article).toHaveCSS('width', '800px');
 });
 
-test('a centered wide README clears the full repository sidebar as its sections resize', async ({ page, context }) => {
+test('a centered wide README clears the full repository sidebar as its sections resize', { tag: '@compat' }, async ({ page, context }) => {
   await page.route(baseURL, route => route.fulfill({ contentType: 'text/html', body: `
     <style>
       .container-xl { display: flex; max-width: 1100px; margin: auto; gap: 16px }
@@ -697,6 +677,18 @@ test('a centered wide README clears the full repository sidebar as its sections 
   await expect.poll(clearance).toBe(16);
   const box = await panel.boundingBox();
   expect(box!.x + box!.width / 2).toBeCloseTo(page.viewportSize()!.width / 2, 0);
+  // A replacement split layout may no longer carry Primer's container-xl class.
+  await page.locator('.container-xl').evaluate(layout => {
+    const replacement = layout.cloneNode(true) as HTMLElement;
+    replacement.removeAttribute('class');
+    replacement.style.cssText = 'display:flex;max-width:1100px;margin:auto;gap:16px';
+    const readme = replacement.querySelector('.refine-overview-readme')!;
+    readme.removeAttribute('class');
+    readme.removeAttribute('style');
+    layout.replaceWith(replacement);
+  });
+  await expect(panel).toHaveCount(1);
+  await expect.poll(clearance).toBe(16);
   await popup.getByRole('radio', { name: 'Default' }).check();
   await expect(panel).toHaveCount(0);
 });
@@ -760,7 +752,87 @@ test('history-only navigation updates reading styles for wiki articles and edito
   await expect(body).toHaveCSS('font-size', '16px');
 });
 
-test('classic repository layouts keep files and conversations visible', async ({ page, context }) => {
+test('PR files and changes follow the PR setting across layout replacements', { tag: '@compat' }, async ({ page, context }) => {
+  await page.setViewportSize({ width: 2400, height: 900 });
+  await open(page, '/pull/7/files');
+  const popup = await popupFor(context);
+  await page.locator('main').evaluate(main => {
+    main.style.padding = '0 32px';
+    main.innerHTML = '<div id="files_bucket"><div class="Layout"><div class="Layout-main">Diff</div>' +
+      '<aside class="Layout-sidebar">File tree</aside></div></div>';
+  });
+  const files = page.locator('#files_bucket');
+  await expect(files).toHaveCSS('width', '2336px');
+  await popup.evaluate(() => chrome.storage.local.set({ 'refine:width:pulls': 960, 'refine:width:diff': 1024 }));
+  await expect(files).toHaveCSS('width', '960px');
+  expect((await files.boundingBox())!.x).toBe(720);
+  await expect(page.locator('aside')).toBeVisible();
+  await expect(page.locator('.Layout-main')).toHaveCSS('width', '742px');
+  await page.evaluate(() => {
+    history.pushState({}, '', '/acme/workspace/pull/7/changes');
+    document.querySelector('main')!.innerHTML =
+      '<div id="diff-comparison-viewer-container" style="max-width:1280px">Changes</div>';
+  });
+  const viewer = page.locator('#diff-comparison-viewer-container');
+  await expect(viewer).toHaveCSS('width', '960px');
+  for (const [mode, width] of [['Wide', 1600], ['Full width', 2336], ['Default', 1280]] as const) {
+    await popup.getByRole('radio', { name: mode, exact: true }).check();
+    await expect(viewer).toHaveCSS('width', width + 'px');
+  }
+});
+
+test('issue content and Focus survive renamed classes and a wrapped thread', { tag: '@compat' }, async ({ page, context }) => {
+  await open(page);
+  const popup = await popupFor(context);
+  await page.locator('main').evaluate(main => {
+    main.innerHTML = `<div data-testid="issue-artifacts-panel-layout">
+      <section style="max-width:1120px;margin:auto;box-sizing:border-box;padding:0 24px">
+        <div style="display:grid;grid-template-columns:1fr 240px">
+          <div><div data-testid="issue-viewer-issue-container">Thread</div></div>
+          <aside data-testid="issue-viewer-metadata-container">Labels</aside>
+        </div>
+      </section>
+    </div>`;
+  });
+  const thread = page.getByText('Thread', { exact: true });
+  await expect(thread).toHaveCSS('width', '832px');
+  await popup.getByRole('radio', { name: 'Full width' }).check();
+  await expect(thread).toHaveCSS('width', '1116px');
+  await popup.getByLabel('Focus', { exact: true }).check();
+  await expect(thread).toHaveCSS('width', '1368px');
+  await popup.getByRole('button', { name: 'Reset', exact: true }).click();
+  await expect(thread).toHaveCSS('width', '832px');
+});
+
+test('classic README can be the Markdown body under a main landmark without PJAX', { tag: '@compat' }, async ({ page, context }) => {
+  await open(page, '');
+  const popup = await popupFor(context);
+  await page.locator('main').evaluate(main => {
+    main.removeAttribute('id');
+    main.innerHTML = `<div class="container-xl"><div class="Layout"><div class="Layout-main" style="padding-left:24px">
+      <div id="files">Files</div><article id="readme" class="markdown-body">README</article>
+    </div><aside class="Layout-sidebar"><div style="height:180px">About</div></aside></div></div>`;
+  });
+  const readme = page.locator('#readme');
+  const fileWidth = await page.locator('#files').evaluate(el => el.clientWidth);
+  await popup.evaluate(() => chrome.storage.local.set({ 'refine:width': 'full', 'refine:fontSize': 19 }));
+  await expect(readme).toHaveClass(/refine-overview-readme/);
+  await expect(readme).toHaveCSS('font-size', '19px');
+  await expect.poll(() => readme.evaluate(el => el.getBoundingClientRect().width)).toBe(1408);
+  await expect.poll(() => readme.evaluate(el => el.getBoundingClientRect().left)).toBe(16);
+  expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBe(1440);
+  expect(await page.locator('#files').evaluate(el => el.clientWidth)).toBe(fileWidth);
+  expect((await readme.boundingBox())!.y).toBeGreaterThanOrEqual((await page.locator('aside div').boundingBox())!.y + 180);
+  await popup.evaluate(() => chrome.storage.local.set({ 'refine:width:markdown': 960 }));
+  await expect.poll(() => readme.evaluate(el => el.getBoundingClientRect().width)).toBe(960);
+  await expect.poll(() => readme.evaluate(el => el.getBoundingClientRect().left)).toBe(240);
+  await popup.getByRole('button', { name: 'Reset', exact: true }).click();
+  await expect(readme).not.toHaveClass(/refine-overview-readme/);
+  await expect(readme).toHaveCSS('font-size', '14px');
+  await expect.poll(() => readme.evaluate(el => el.getBoundingClientRect().width)).toBe(fileWidth);
+});
+
+test('classic repository layouts keep files and conversations visible', { tag: '@compat' }, async ({ page, context }) => {
   const popup = await popupFor(context);
   const options = await optionsFor(popup);
   await popup.getByRole('radio', { name: 'Full width' }).check();
@@ -784,6 +856,12 @@ test('classic repository layouts keep files and conversations visible', async ({
   });
   await expect(page.locator('.container')).toHaveCSS('width', '1384px');
   await expect(page.locator('.markdown-body')).toHaveCSS('font-size', '19px');
+  // A standalone file can use the same #readme structure as the repository overview.
+  await page.locator('.container').evaluate(container => {
+    container.innerHTML = '<div class="Layout-main"><div id="readme"><div class="markdown-body">Guide</div></div></div>';
+  });
+  await expect(page.locator('#readme')).toHaveCSS('width', '1384px');
+  await expect(page.locator('#readme')).not.toHaveClass(/refine-overview-readme/);
   await open(page, '/pull/7');
   await page.locator('main').evaluate(main => {
     main.innerHTML = '<div id="discussion_bucket"><div class="col-md-9" style="width:75%">Thread</div><div id="pr-conversation-sidebar">Labels</div></div>';
@@ -795,7 +873,7 @@ test('classic repository layouts keep files and conversations visible', async ({
   await expect(page.locator('#pr-conversation-sidebar')).toBeVisible();
 });
 
-test('classic Wiki preview reads sibling controls from the editor form', async ({ page, context }) => {
+test('classic Wiki preview reads sibling controls from the editor form', { tag: '@compat' }, async ({ page, context }) => {
   const options = await optionsFor(await popupFor(context));
   await options.getByLabel('Editor height').selectOption('320');
   await options.getByLabel('Side-by-side Markdown preview').check();
@@ -806,22 +884,23 @@ test('classic Wiki preview reads sibling controls from the editor form', async (
     }).formData();
     expect(headers['x-requested-with']).toBe('XMLHttpRequest');
     expect(body.get('authenticity_token')).toBe('preview-token');
-    await route.fulfill({ contentType: 'text/html', body: '<p>' + body.get('wiki_format') + '</p>' });
+    await route.fulfill({ contentType: 'text/html', body: '<p>' + body.get('path') + ' ' + body.get('wiki_format') + '</p>' });
   });
   await page.goto(baseURL + '/wiki/Guide/_edit');
   await page.locator('main').evaluate(main => {
     main.innerHTML = `<form><input name="authenticity_token" value="save-token">
+      <input type="hidden" class="js-path" value="Guide">
       <input class="js-data-preview-url-csrf" value="preview-token">
       <select id="gollum-editor-format"><option>asciidoc</option><option>markdown</option></select>
       <div data-preview-url="/acme/workspace/wiki/preview/"><textarea name="gollum:body">Draft</textarea></div></form>`;
   });
   await expect(page.locator('textarea')).toHaveCSS('height', '320px');
-  await expect(page.locator('.refine-split-preview')).toHaveText('asciidoc');
+  await expect(page.locator('.refine-split-preview')).toHaveText('Guide asciidoc');
   await page.locator('select').selectOption('markdown');
-  await expect(page.locator('.refine-split-preview')).toHaveText('markdown');
+  await expect(page.locator('.refine-split-preview')).toHaveText('Guide markdown');
 });
 
-test('enterprise access is scoped to one host, survives reset and can be removed', async ({ page, context }) => {
+test('enterprise access is scoped to one host, survives reset and can be removed', { tag: '@compat' }, async ({ page, context }) => {
   const host = 'git.corp.test';
   const issueURL = 'https://' + host + '/acme/workspace/issues/42';
   await context.route('https://*.corp.test/**', route => route.fulfill({ contentType: 'text/html', body: fixture }));
@@ -896,6 +975,31 @@ test('enterprise access is scoped to one host, survives reset and can be removed
   await expect(page.locator('.markdown-body')).toHaveCSS('font-size', '19px');
   await page.reload();
   await expect(page.locator('.markdown-body')).toHaveCSS('font-size', '19px');
+  // Nested Primer and React wrappers can each constrain the thread, even without an editor.
+  await page.setViewportSize({ width: 2200, height: 1000 });
+  await page.locator('main').evaluate(main => {
+    main.style.padding = '0';
+    main.innerHTML = `<div data-width="large" style="max-width:1280px;margin:auto">
+      <div style="max-width:1120px;margin:auto">
+        <div style="display:grid;grid-template-columns:1fr 220px">
+          <div data-testid="issue-viewer-issue-container"><div id="issue-body-viewer">Thread</div></div>
+          <aside data-testid="issue-viewer-metadata-container">Labels</aside>
+        </div>
+      </div>
+    </div>`;
+  });
+  const thread = page.locator('#issue-body-viewer');
+  await expect(thread).toHaveCSS('width', '900px');
+  const focus = popup.getByLabel('Focus', { exact: true });
+  await focus.check();
+  await expect(page.locator('aside')).toBeHidden();
+  await expect(thread).toHaveCSS('width', '1120px');
+  await focus.uncheck();
+  await expect(thread).toHaveCSS('width', '900px');
+  for (const [mode, pixels] of [['Wide', 1368], ['Full width', 1968], ['Default', 900]] as const) {
+    await popup.getByRole('radio', { name: mode, exact: true }).check();
+    await expect(thread).toHaveCSS('width', pixels + 'px');
+  }
   const enterpriseEndpoint = 'https://' + host + '/preview';
   await page.route(enterpriseEndpoint, route => route.fulfill({ contentType: 'text/html', body: '<p>Enterprise preview</p>' }));
   await options.getByLabel('Side-by-side Markdown preview').check();

@@ -1,5 +1,6 @@
 /* Repository pages use both legacy containers and Primer's React page layouts. */
 /* Classic file pages constrain the whole file, sometimes with a fixed width. */
+html.refine-blob.refine-wide :is(.container, .container-lg, .container-xl):has(#readme.markdown-body, .Layout-main #readme .markdown-body),
 html.refine-document.refine-wide :is(.container, .container-lg, .container-xl):has(.file .markdown-body, #readme .markdown-body):not(:has(.Layout-main #readme, #folders-and-files)) {
   box-sizing: border-box;
   width: 100% !important;
@@ -21,30 +22,36 @@ html.refine-document.refine-wide :is(#repo-content-pjax-container, #repos-split-
 /* Center the overview README in the repository pane without resizing the file list. */
 html.refine-document.refine-wide .refine-overview-readme {
   --refine-panel-width: min(var(--refine-pane-width), calc(var(--refine-layout-limit, var(--refine-pane-width)) + 2 * var(--refine-issue-gutter, 8px) + 2px));
+  box-sizing: border-box;
   width: var(--refine-panel-width);
   flex-shrink: 0;
   max-width: none !important;
   position: relative;
   margin-inline: 0 !important;
-  left: var(--refine-pane-center);
-  translate: -50% 0;
+  left: var(--refine-pane-offset, 0px);
   margin-block-start: var(--refine-sidebar-clearance, 0px);
+}
+/* Some classic pages use the article itself as the panel, without a padded wrapper. */
+html.refine-document.refine-wide #readme.refine-overview-readme.markdown-body {
+  width: min(var(--refine-pane-width), var(--refine-layout-limit, var(--refine-pane-width))) !important;
 }
 html.refine-document.refine-wide :is(#repo-content-pjax-container, #repos-split-pane-content) .js-snippet-clipboard-copy-unpositioned:has(> article.markdown-body) {
   padding-inline: var(--refine-issue-gutter, 8px) !important;
 }
-html.refine-document.refine-wide :is(#repo-content-pjax-container, #repos-split-pane-content) :is(article.markdown-body, #readme.markdown-body, #readme .markdown-body, .file .markdown-body) {
+html.refine-document.refine-wide :is(main, [role="main"], #repo-content-pjax-container, #repos-split-pane-content)
+  :is(article.markdown-body, #readme.markdown-body, #readme .markdown-body, .file .markdown-body):not(.refine-overview-readme) {
   box-sizing: border-box;
   max-width: var(--refine-layout-limit, none) !important;
   margin-inline: auto !important;
   width: 100% !important;
 }
+/* Classic PR files have no container-xl. Keep the tree and diff in one centered layout. */
+html.refine-wide:not(.refine-document) :is(#files_bucket, #diff-comparison-viewer-container),
 html.refine-diff.refine-wide #diff-content-parent {
   max-width: var(--refine-layout-limit, none) !important;
   margin-inline: auto;
 }
 html.refine-capped {
-  --refine-layout-limit: 1600px;
   --refine-issue-gutter: 16px;
 }
 
@@ -52,9 +59,25 @@ html.refine-wide:not(.refine-document) :is(main, [role="main"], #repo-content-pj
 html.refine-wide:not(.refine-document) :is(.container-xl, .container-lg, .container):has(#repo-content-pjax-container),
 html.refine-wide:not(.refine-document) :is(main, [role="main"], #repo-content-pjax-container) :is(.container-xl, .container-lg, .container),
 html.refine-wide:not(.refine-document) main [data-width="xlarge"],
-html.refine-wide:not(.refine-document) [data-testid="issue-artifacts-panel-layout"] [class^="contentContainer__"],
 html.refine-wide:not(.refine-document) [data-component="SplitPageLayout.Content"]:has(.pull-discussion-timeline),
 html.refine-wide:not(.refine-document) [data-component="SplitPageLayout.Content"] > [data-width]:has(.pull-discussion-timeline) {
+  max-width: var(--refine-layout-limit, none) !important;
+}
+
+/* Enterprise builds can nest width limits in unnamed wrappers. Follow the
+   page content so replacement React nodes work without matching hashed classes. */
+html.refine-enterprise.refine-wide:not(.refine-document) :is(main, [role="main"], #repo-content-pjax-container, #repos-split-pane-content) {
+  max-width: var(--refine-layout-limit, none) !important;
+  box-sizing: border-box;
+  margin-inline: auto;
+}
+html.refine-enterprise.refine-wide:not(.refine-document) :is(main, [role="main"], #repo-content-pjax-container, #repos-split-pane-content)
+  :is([data-width="large"], [data-width="xlarge"], [data-testid="issue-artifacts-panel-layout"], #discussion_bucket, #wiki-wrapper),
+html.refine-enterprise.refine-wide:not(.refine-document) :is(main, [role="main"], #repo-content-pjax-container, #repos-split-pane-content)
+  :is(div, section, react-app):has(
+    #issue-body-viewer, [data-testid="issue-viewer-issue-container"], [data-testid="issues-list-surface"],
+    #discussion_bucket, .pull-discussion-timeline, #wiki-body, #diff-content-parent
+  ) {
   max-width: var(--refine-layout-limit, none) !important;
 }
 
@@ -87,8 +110,16 @@ html.refine-editor-width :is(main, [role="main"]):has(textarea, .cm-editor, .Cod
   }
 }
 
+/* Match the wrapper around the two issue columns even when CSS module names change.
+   Keep the class fallback for layouts with no metadata (e.g. during loading). */
+html.refine-wide:not(.refine-document) [data-testid="issue-artifacts-panel-layout"]
+  :is([class^="contentContainer__"], [class*=" contentContainer__"],
+      :is(div, section):has(> :is(div, section) > [data-testid="issue-viewer-metadata-container"]):has([data-testid="issue-viewer-issue-container"])) {
+  max-width: var(--refine-layout-limit, none) !important;
+  padding-inline: var(--refine-issue-gutter, 8px) !important;
+}
+
 /* Below the native width limit, reclaim space from the issue page gutters. */
-html.refine-wide:not(.refine-document) [data-testid="issue-artifacts-panel-layout"] [class^="contentContainer__"],
 html.refine-wide:not(.refine-document) [data-component="PageLayout.Content"]:has([data-testid="issues-list-surface"]) {
   padding-inline: var(--refine-issue-gutter, 8px) !important;
 }
@@ -110,7 +141,8 @@ html.refine-focus div:has(> #pr-conversation-sidebar:only-child) {
   display: none !important;
 }
 
-html.refine-focus .Layout:has(> .Layout-sidebar) {
+html.refine-focus .Layout:has(> .Layout-sidebar),
+html.refine-focus :is(div, section):has([data-testid="issue-viewer-issue-container"]):has(> [data-testid="issue-viewer-metadata-container"]) {
   --Layout-sidebar-width: 0px;
   grid-template-columns: minmax(0, 1fr) !important;
 }
@@ -122,7 +154,8 @@ html.refine-focus div:has(> [data-testid="issue-viewer-issue-container"]) {
 }
 
 html.refine-custom-font:not(.refine-diff, .refine-document) .markdown-body,
-html.refine-custom-font.refine-document :is(#repo-content-pjax-container, #repos-split-pane-content) :is(article.markdown-body, #readme.markdown-body, #readme .markdown-body, .file .markdown-body) {
+html.refine-custom-font.refine-document :is(main, [role="main"], #repo-content-pjax-container, #repos-split-pane-content)
+  :is(article.markdown-body, #readme.markdown-body, #readme .markdown-body, .file .markdown-body) {
   font-size: var(--refine-font-size) !important;
   line-height: 1.75 !important;
 }

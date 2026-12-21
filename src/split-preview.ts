@@ -7,6 +7,7 @@ let markdown: InstanceType<typeof MarkdownIt> | undefined;
 const editorSelector = '.cm-editor:has(.cm-content[contenteditable="true"]), .CodeMirror, textarea#code-editor, textarea#code, textarea[aria-label="File content"]';
 const issueSelector = 'textarea:is(.js-comment-field, .comment-form-textarea, [name="body"], [name$="[body]"], [data-testid="markdown-editor-textarea"], [aria-label="Markdown value"], #issue-body), .js-write-bucket textarea';
 const wikiSelector = 'textarea:is(#wiki-body, #gollum-editor-body, [name="wiki[body]"], [name="gollum:body"])';
+const localPreviewLabel = 'GitHub preview unavailable · Local preview';
 let mode: SplitPreviewMode;
 let pathname = '';
 interface Preview {
@@ -19,7 +20,7 @@ interface Preview {
   timer?: number;
 }
 const previews = new Map<HTMLElement, Preview>();
-// Turbo can change the URL while the previous issue's editor is still mounted.
+// A hidden Write panel can survive navigation and become visible under a new URL.
 const previousDrafts = new WeakMap<HTMLElement, { path: string; text: string }>();
 const observedEditors = new Set<HTMLElement>();
 // GitHub can show the same Write panel again without replacing any DOM nodes.
@@ -48,11 +49,17 @@ function cancelNative(preview: Preview): void {
   preview.pending = undefined;
 }
 
+function rememberDraft(editor: HTMLElement, text: string | undefined): void {
+  // Repeated navigation without an edit must not reassign the draft to a later page.
+  if (text && previousDrafts.get(editor)?.text !== text) previousDrafts.set(editor, { path: pathname, text });
+}
+
 function removePreview(editor: HTMLElement): void {
   const preview = previews.get(editor);
   delete editor.dataset.refineEditor;
   editor.classList.remove('refine-split-source');
   if (!preview) return;
+  rememberDraft(editor, editor instanceof HTMLTextAreaElement ? editor.value : preview.lastText);
   cancelNative(preview);
   preview.scroll.destroy();
   preview.pane.remove();
@@ -65,15 +72,20 @@ function restoreTabs(): void {
   document.querySelectorAll('.refine-split-tab').forEach(tab => tab.classList.remove('refine-split-tab'));
 }
 
-// Reloading an unpacked extension replaces the script context but retains its DOM.
+// Reloading an extension or restoring cached HTML can leave copies of our DOM.
+// Keep live panes (e.g. a different comment form) and discard only orphaned ones.
 export function clearStalePreviews(): void {
-  document.querySelectorAll('section.refine-split-preview[aria-label="Markdown preview"]').forEach(pane => pane.remove());
-  document.querySelectorAll('.refine-split-host').forEach(host => host.classList.remove('refine-split-host'));
-  document.querySelectorAll('.refine-split-source').forEach(editor => {
-    editor.classList.remove('refine-split-source');
-    editor.removeAttribute('data-refine-editor');
+  const live = new Set([...previews.values()].map(preview => preview.pane));
+  document.querySelectorAll<HTMLElement>('section.refine-split-preview[aria-label="Markdown preview"]').forEach(pane => {
+    if (!live.has(pane)) pane.remove();
   });
-  restoreTabs();
+  document.querySelectorAll('.refine-split-host').forEach(host => {
+    if (!host.querySelector(':scope > .refine-split-preview')) host.classList.remove('refine-split-host');
+  });
+  document.querySelectorAll<HTMLElement>('.refine-split-source').forEach(editor => {
+    if (!previews.has(editor)) removePreview(editor);
+  });
+  if (!previews.size) restoreTabs();
 }
 
 function editorTabs() {
@@ -87,9 +99,7 @@ function editorTabs() {
   }
 }
 
-async function refresh(): Promise<void> {
-  if (!chrome.runtime?.id) { setSplitPreview(undefined); return; }
-  const request = ++revision;
+function visibleEditors(): Set<HTMLElement> {
   const selector = mode === 'issue' ? issueSelector : mode === 'wiki' ? wikiSelector + ', ' + editorSelector : editorSelector;
   const candidates = new Set([...document.querySelectorAll<HTMLElement>(selector)].filter(editor =>
     !(editor instanceof HTMLTextAreaElement && editor.closest('.CodeMirror, .cm-editor'))));
@@ -99,18 +109,64 @@ async function refresh(): Promise<void> {
       observedEditors.delete(editor);
     }
   }
+  const visible = new Set<HTMLElement>();
+  let restored = false;
   for (const editor of candidates) {
     if (!observedEditors.has(editor)) {
+      if (editor.classList.contains('refine-split-source')) restored = true;
       editorSizes.observe(editor);
       observedEditors.add(editor);
     }
+    if (editor.getClientRects().length && !editor.closest('[hidden]')) {
+      visible.add(editor);
+    } else if (editor instanceof HTMLTextAreaElement) {
+      // Collapsed forms can contain a draft even before our first preview.
+      rememberDraft(editor, editor.value);
+    }
   }
-  const editors = [...candidates].filter(editor => editor.getClientRects().length && !editor.closest('[hidden]'));
   for (const [editor, { pane, host }] of previews) {
-    if (!editors.includes(editor) || pane.parentElement !== host || editor.parentElement !== host) removePreview(editor);
+    if (!visible.has(editor) || pane.parentElement !== host || editor.parentElement !== host) removePreview(editor);
   }
+  if (restored) clearStalePreviews();
+  return visible;
+}
+
+function createPreview(editor: HTMLElement, host: HTMLElement): Preview {
+  const pane = document.createElement('section');
+  pane.className = 'refine-split-preview markdown-body';
+  pane.setAttribute('aria-label', 'Markdown preview');
+  pane.tabIndex = 0;
+  editor.after(pane);
+  const preview = { host, pane, scroll: linkScroll(editor, pane) };
+  previews.set(editor, preview);
+  return preview;
+}
+
+function updatePreview(editor: HTMLElement, preview: Preview, text: string): void {
+  const native = nativePreviewRequest(editor, mode);
+  const context = JSON.stringify([location.pathname, native?.url.href, native?.fields.toString()]);
+  if (text === preview.lastText && context === preview.context) return;
+
+  cancelNative(preview);
+  delete preview.pane.dataset.localPreview;
+  render(preview.pane, text);
+  preview.scroll.updated(text);
+  preview.lastText = text;
+  preview.context = context;
+  if (!text.trim() || mode === 'file') return;
+  if (native) {
+    preview.timer = window.setTimeout(() => void updateNative(editor, preview, native, text), 400);
+  } else {
+    preview.pane.dataset.localPreview = localPreviewLabel;
+  }
+}
+
+async function refresh(): Promise<void> {
+  if (!chrome.runtime?.id) { setSplitPreview(undefined); return; }
+  const request = ++revision;
+  const editors = visibleEditors();
   const tabs = mode === 'file' ? editorTabs() : undefined;
-  if (!editors.length) {
+  if (!editors.size) {
     restoreTabs();
     if (tabs?.preview.matches('[aria-selected="true"], [aria-pressed="true"], [aria-checked="true"]')) tabs.edit.click();
     return;
@@ -126,33 +182,9 @@ async function refresh(): Promise<void> {
     if (old && old.path !== pathname && old.text === text) continue;
     previousDrafts.delete(editor);
     if (!editor.classList.contains('refine-split-source')) editor.classList.add('refine-split-source');
-    let preview = previews.get(editor);
-    if (!preview) {
-      const pane = document.createElement('section');
-      pane.className = 'refine-split-preview markdown-body';
-      pane.setAttribute('aria-label', 'Markdown preview');
-      pane.tabIndex = 0;
-      editor.after(pane);
-      preview = { host, pane, scroll: linkScroll(editor, pane) };
-      previews.set(editor, preview);
-    }
+    const preview = previews.get(editor) ?? createPreview(editor, host);
     if (!host.classList.contains('refine-split-host')) host.classList.add('refine-split-host');
-    const native = nativePreviewRequest(editor, mode);
-    const context = JSON.stringify([location.pathname, native?.url.href, native?.fields.toString()]);
-    if (text !== preview.lastText || context !== preview.context) {
-      cancelNative(preview);
-      delete preview.pane.dataset.localPreview;
-      render(preview.pane, text);
-      preview.scroll.updated(text);
-      preview.lastText = text;
-      preview.context = context;
-      if (!native && mode !== 'file' && text.trim()) {
-        preview.pane.dataset.localPreview = 'GitHub preview unavailable · Local preview';
-      }
-      if (native && text.trim()) {
-        preview.timer = window.setTimeout(() => void updateNative(editor, preview, native, text), 400);
-      }
-    }
+    updatePreview(editor, preview, text);
   }
   if (tabs && previews.size) {
     for (const tab of [tabs.edit, tabs.preview]) tab.classList.add('refine-split-tab');
@@ -178,7 +210,7 @@ async function updateNative(editor: HTMLElement, preview: Preview,
     preview.pane.replaceChildren(result);
     preview.scroll.updated(text);
   } catch {
-    if (current()) preview.pane.dataset.localPreview = 'GitHub preview unavailable · Local preview';
+    if (current()) preview.pane.dataset.localPreview = localPreviewLabel;
   } finally {
     if (preview.pending === controller) preview.pending = undefined;
   }
@@ -221,21 +253,16 @@ function resolveLinks(content: DocumentFragment): void {
 export function setSplitPreview(active: SplitPreviewMode): void {
   const nextPath = location.pathname.replace(/\/$/, '');
   if (active === mode && pathname === nextPath) { if (active) schedule(); return; }
-  if (pathname !== nextPath && (mode === 'issue' || mode === 'wiki')) {
-    for (const [editor, preview] of previews) {
-      const text = editor instanceof HTMLTextAreaElement ? editor.value : preview.lastText;
-      if (text) previousDrafts.set(editor, { path: pathname, text });
-    }
-  }
-  mode = active;
   revision++;
   clearTimeout(timer);
   timer = 0;
-  pathname = nextPath;
   editorSizes.disconnect();
   observedEditors.clear();
+  // Remember outgoing drafts against their original path before switching modes.
   for (const editor of previews.keys()) removePreview(editor);
   restoreTabs();
+  mode = active;
+  pathname = nextPath;
   if (active) {
     observer.observe(document.documentElement, {
       subtree: true, childList: true, characterData: true,

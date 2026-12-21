@@ -1,4 +1,7 @@
-import { editorHeights, effectiveWidth, fontSizes, pageTypes, setAllWidths, setPageWidth, setSetting, widthLabels, widthStops, type WidthPreset, type PageWidth, type Settings } from './model';
+import {
+  editorHeights, effectiveWidth, fontSizes, pageTypes, setAllWidths, setPageWidth, setSetting,
+  widthLabels, widthLimit, widthStops, type WidthPreset, type PageWidth, type Settings,
+} from './model';
 
 export function el<K extends keyof HTMLElementTagNameMap>(tag: K, className = '', text = ''): HTMLElementTagNameMap[K] {
   const element = document.createElement(tag); element.className = className; element.textContent = text; return element;
@@ -72,8 +75,7 @@ function widthPicker(current: PageWidth | undefined, save: (width: PageWidth) =>
 }
 
 function widthText(width: PageWidth): string {
-  if (typeof width === 'number') return width + ' px';
-  return width === 'wide' ? '1600 px' : widthLabels[width];
+  return width === 'default' || width === 'full' ? widthLabels[width] : widthLimit(width) + ' px';
 }
 
 function widthSlider(title: string, name: string, current: PageWidth | 'inherit',

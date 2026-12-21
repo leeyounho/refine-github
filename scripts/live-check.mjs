@@ -31,6 +31,7 @@ try {
     { repo: 'vercel/next.js', path: 'discussions/10640', content: '.comment-body.markdown-body', type: 'Discussions' },
     { repo: 'leeyounho/refine-github', path: 'discussions/3', content: '#discussion_bucket .comment-body.markdown-body', type: 'Discussions', viewport: 1280 },
     { path: 'pull/65579', content: '.pull-discussion-timeline .comment-body', sidebar: '#pr-conversation-sidebar' },
+    { path: 'pull/65579/files', content: '#files_bucket, #diff-comparison-viewer-container', viewport: 2400 },
     { path: 'issues', content: '[data-testid="issues-list-surface"]', viewport: 1024 },
     { path: 'pulls', content: list },
     { path: '', content: 'article.markdown-body', type: 'README & Markdown' },
@@ -49,8 +50,29 @@ try {
     const body = page.locator(content).first();
     await expect(body).toBeVisible();
     const width = () => body.evaluate(node => node.getBoundingClientRect().width);
-    await expect.poll(width).toBeGreaterThan(0);
-    const originalWidth = await width();
+    // React can replace a node between a successful poll and a second read.
+    // Keep the exact measurement that passed for logging and later comparisons.
+    let originalWidth, wideWidth;
+    await expect.poll(async () => originalWidth = await width()).toBeGreaterThan(0);
+    if (path.endsWith('/files')) {
+      // The classic diff is already full width. Check narrowing and restoration.
+      const diff = page.locator('#files_bucket .js-file, #diff-comparison-viewer-container [id^="diff-"]').first();
+      await expect(diff).toBeVisible();
+      const diffWidth = () => diff.evaluate(el => el.getBoundingClientRect().width);
+      const originalDiff = await diffWidth();
+      await typeWidth.press('ArrowRight');
+      await typeWidth.press('ArrowRight');
+      await expect.poll(width).toBe(960);
+      await expect.poll(diffWidth).toBeLessThan(originalDiff);
+      await expect.poll(diffWidth).toBeGreaterThan(0);
+      const narrowDiff = await diffWidth();
+      await typeWidth.press('Home');
+      await expect.poll(width).toBeCloseTo(originalWidth, 0);
+      await expect.poll(diffWidth).toBeCloseTo(originalDiff, 0);
+      console.log(path, 'layout', originalWidth, '→ 960 →', await width(), 'px; diff', originalDiff, '→', narrowDiff, 'px');
+      await page.screenshot({ path: 'artifacts/live-' + path.replaceAll('/', '-') + '.png' });
+      continue;
+    }
     if (path === 'discussions/3') {
       await typeWidth.press('ArrowRight'); // GitHub default
       await typeWidth.press('ArrowRight'); // 960 px
@@ -109,10 +131,10 @@ try {
       for (let step = 0; step < 2 + (1600 - 960) / 16; step++) await typeWidth.press('ArrowRight');
       await expect(typeWidth).toHaveAttribute('aria-valuetext', '1600 px');
     } else await typeWidth.press('End');
-    if (capped) await expect.poll(width).toBe(1600);
-    else await expect.poll(width).toBeGreaterThan(originalWidth + 10);
+    const measured = expect.poll(async () => wideWidth = await width());
+    if (capped) await measured.toBe(1600);
+    else await measured.toBeGreaterThan(originalWidth + 10);
     if (type === 'README & Markdown') await expect(body).toHaveCSS('font-size', '18px');
-    const wideWidth = await width();
     if (sidebar) {
       const panel = page.locator(sidebar).first();
       await expect(panel).toBeVisible();
@@ -125,7 +147,7 @@ try {
     }
     await typeWidth.press('Home');
     await expect.poll(width).toBeCloseTo(originalWidth, 0);
-    console.log(path, Math.round(originalWidth), '→', Math.round(wideWidth), 'px');
+    console.log(path || 'repository', Math.round(originalWidth), '→', Math.round(wideWidth), 'px');
     if (path === 'issues/1') {
       await page.setViewportSize({ width: 2560, height: 1000 });
       const nativeWidth = await width();
